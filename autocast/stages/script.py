@@ -1,8 +1,8 @@
+
 """Stage: script — topic -> narration text.
 
-Reads `spine.topic`, writes `spine.script`. The LLM call is behind the cascade;
-in dry-run we return a deterministic placeholder script so `direction` and `tts`
-have real text to flow.
+Reads `spine.topic`, writes `spine.script`.
+Creates concise narration suitable for MISTERIX YouTube Shorts.
 """
 
 from __future__ import annotations
@@ -18,40 +18,45 @@ log = logging.getLogger("autocast.stages.script")
 
 STAGE = "script"
 
-# Narration length that lands near the target runtime once spoken. Kept as a
-# guardrail against a runaway LLM, not a hard truncation.
-_MIN_WORDS = 60
-_MAX_WORDS = 320
-
 
 def _script_prompt(title: str, target_len_s: int) -> str:
+    min_words = round(target_len_s * 1.8)
+    max_words = round(target_len_s * 2.6)
+    paragraphs = max(1, round(target_len_s / 15))
+
     return (
-        f"Write a {target_len_s}-second YouTube narration script about: {title}\n\n"
+        f"Write a {target_len_s}-second YouTube Shorts narration about: {title}\n\n"
+        f"Target length: {min_words}-{max_words} words.\n"
+        f"Use approximately {paragraphs} short paragraphs.\n\n"
         "Rules:\n"
-        "- Return ONLY the spoken narration — no headings, no stage directions, no "
-        "'[music]' cues, no markdown, no speaker labels.\n"
-        "- Hook the viewer in the first sentence.\n"
-        "- Conversational, vivid, faceless-documentary tone.\n"
-        f"- About {max(1, target_len_s // 4)} short paragraphs; end with a memorable line.\n"
+        "- Write in natural, fluent Italian.\n"
+        "- Return ONLY the spoken narration.\n"
+        "- Start with a powerful hook that grabs attention immediately.\n"
+        "- Use a mysterious, fascinating documentary tone.\n"
+        "- Keep sentences short, clear and easy to narrate.\n"
+        "- Build curiosity throughout the story.\n"
+        "- End with a surprising or memorable line.\n"
+        "- No headings, markdown, speaker labels or production directions.\n"
     )
 
 
 def _clean_script(text: str) -> str:
-    """Strip markdown/label noise an LLM sometimes adds around the narration."""
+    """Remove formatting and production cues from generated narration."""
     lines = []
+
     for raw in text.splitlines():
-        # Drop heading marks and markdown emphasis outright — narration is spoken
-        # text, so a literal '*' or '#' is always noise, wherever it sits.
         line = raw.strip().lstrip("#").strip().replace("*", "")
         low = line.lower()
-        # Drop bracketed production cues entirely ("[music]", "[cut to ...]").
+
         if low.startswith("["):
             continue
-        # Strip a leading speaker/section label ("Narration:", "Script:", "Title:").
+
         if low.startswith(("title:", "script:", "narration:")):
             line = line.split(":", 1)[-1].strip()
+
         if line:
             lines.append(line)
+
     return " ".join(lines).strip()
 
 
@@ -61,15 +66,19 @@ def run(spine: Run, cfg: Config, *, dry_run: bool = False) -> Run:
 
     title = spine.topic.title
     prompt = _script_prompt(title, cfg.target_len_s)
-    providers = build_llm_providers(cfg, prompt=prompt, kind="script", dry_run=dry_run)
+
+    providers = build_llm_providers(
+        cfg,
+        prompt=prompt,
+        kind="script",
+        dry_run=dry_run,
+    )
+
     llm_text, provider = try_llm(providers)
 
     if dry_run or not llm_text:
-        # No live LLM: prefer the topic's bespoke seed narration (distinct per
-        # topic) over the generic placeholder, so keyless days aren't identical.
-        # The generic fallback shares its narration with the direction stage's
-        # generic shots, so script<->shots stay coherent for non-seed titles too.
         seed = seed_for_title(title)
+
         if seed is not None:
             text = seed.script
             provider = TEMPLATE_SEED
@@ -77,18 +86,37 @@ def run(spine: Run, cfg: Config, *, dry_run: bool = False) -> Run:
             text = generic_script(title)
     else:
         text = _clean_script(llm_text)
-        wc = len(text.split())
-        if wc < _MIN_WORDS:
-            log.warning("script: LLM output too short (%d words); using template", wc)
+
+        min_words = round(cfg.target_len_s * 1.8)
+        max_words = round(cfg.target_len_s * 2.6)
+
+        word_count = len(text.split())
+
+        if word_count < min_words:
+            log.warning(
+                "script: LLM output too short (%d words); using template",
+                word_count,
+            )
             text = generic_script(title)
-        elif wc > _MAX_WORDS:
-            text = " ".join(text.split()[:_MAX_WORDS])
+
+        elif word_count > max_words:
+            words = text.split()
+            text = " ".join(words[:max_words]).rstrip(" ,;:")
+            if text and text[-1] not in ".!?":
+                text += "."
 
     spine.script = Script(
         full_text=text,
         word_count=len(text.split()),
         provider=provider,
     )
+
     spine.stage(STAGE).provider_used = provider
-    log.info("script: %d words via %s", spine.script.word_count, provider)
+
+    log.info(
+        "script: %d words via %s",
+        spine.script.word_count,
+        provider,
+    )
+
     return spine
