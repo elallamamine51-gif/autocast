@@ -1,12 +1,7 @@
-"""Stage: direction — script -> the shot list (THE keystone).
 
-`shots[]` drives everything downstream: image count, Ken Burns clip count, scene
-pacing, caption timing, and total duration. Reads `spine.script`, writes
-`spine.shots`. The LLM (Gemini responseSchema) is stubbed behind the cascade;
-in dry-run we emit a real, well-formed 3-shot list.
+"""Stage: direction — script -> the shot list.
 
-Cerebras is disallowed here (allow_cerebras=False) — its 8k context can't hold
-the full script for structured shot-listing (research §1).
+Creates cinematic vertical scenes for MISTERIX YouTube Shorts.
 """
 
 from __future__ import annotations
@@ -26,76 +21,102 @@ STAGE = "direction"
 
 _MOTIONS = ("zoom_in", "zoom_out", "pan_left", "pan_right")
 _MIN_SHOTS = 3
-_MAX_SHOTS = 12
+_MAX_SHOTS = 8
 
 
 def _template_shots(title: str) -> tuple[list[dict], str]:
-    """The non-LLM shot list for a topic: its bespoke seed shots (distinct per
-    topic) when the title is a known evergreen seed, else a topic-neutral generic
-    list. Returns (shots, provider_label). Copies dicts so callers never mutate
-    the shared template data."""
+    """Return topic-specific shots or generic fallback shots."""
     seed = seed_for_title(title)
+
     if seed is not None:
         return [dict(s) for s in seed.shots], TEMPLATE_SEED
-    # generic_shots() already returns a fresh, title-aware list per call.
+
     return list(generic_shots(title)), "template-fallback"
 
 
 def _direction_prompt(script: str) -> str:
     return (
-        "You are a video director. Break the narration below into a shot list.\n"
-        "Return ONLY a JSON array (no prose, no markdown fences). Each element:\n"
-        '  {"narration": str,   // the exact words spoken during this shot\n'
-        '   "image_prompt": str, // a vivid, cinematic still-image prompt for this beat\n'
-        '   "motion": str,       // one of: zoom_in, zoom_out, pan_left, pan_right\n'
-        '   "caption": str}      // <=5 words of on-screen text\n'
-        "Rules: 4-8 shots. The narration fields, in order, must reconstruct the whole "
-        "script with nothing left out and nothing invented. image_prompt must be "
-        "concrete and photographic.\n\n"
+        "You are a professional visual director for MISTERIX, "
+        "an Italian mystery and documentary YouTube Shorts channel.\n\n"
+        "Break the complete narration into 4-6 cinematic shots.\n"
+        "Return ONLY a valid JSON array, without markdown or explanations.\n\n"
+        "Each element must contain:\n"
+        '{"narration": "exact spoken words", '
+        '"image_prompt": "visual description", '
+        '"motion": "zoom_in, zoom_out, pan_left or pan_right", '
+        '"caption": "short on-screen text"}\n\n'
+        "VISUAL RULES:\n"
+        "- Every image must be composed for a vertical 9:16 video.\n"
+        "- Use cinematic, realistic, high-quality photographic visuals.\n"
+        "- Create one clear visual subject for each scene.\n"
+        "- Use atmospheric lighting and strong visual composition.\n"
+        "- Match every image to the exact moment in the narration.\n"
+        "- Do not request text, subtitles, logos or watermarks inside images.\n"
+        "- Keep captions short, ideally 2-5 words.\n\n"
+        "NARRATION RULES:\n"
+        "- Preserve every spoken word in its original order.\n"
+        "- Do not invent, remove or rewrite narration.\n"
+        "- Divide the narration naturally between the shots.\n"
+        "- Each shot must contain non-empty narration and image_prompt.\n\n"
         f"NARRATION:\n{script}"
     )
 
 
 def _extract_json_array(text: str) -> list:
-    """Pull a JSON array out of an LLM response that may wrap it in fences/prose."""
+    """Extract a JSON array from an LLM response."""
     fenced = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, re.DOTALL)
     candidate = fenced.group(1) if fenced else None
+
     if candidate is None:
         start, end = text.find("["), text.rfind("]")
+
         if start == -1 or end <= start:
             raise ValueError("no JSON array found in LLM output")
+
         candidate = text[start : end + 1]
+
     data = json.loads(candidate)
+
     if not isinstance(data, list) or not data:
         raise ValueError("parsed JSON is not a non-empty array")
+
     return data
 
 
 def _coerce_shots(raw: list) -> list[dict]:
-    """Validate + normalize LLM shot dicts into the fields Shot needs."""
+    """Validate and normalize shot data."""
     shots: list[dict] = []
+
     for item in raw[:_MAX_SHOTS]:
         if not isinstance(item, dict):
             continue
+
         narration = str(item.get("narration", "")).strip()
         image_prompt = str(item.get("image_prompt", "")).strip()
+
         if not narration or not image_prompt:
             continue
+
         motion = str(item.get("motion", "zoom_in")).strip().lower()
+
         if motion not in _MOTIONS:
             motion = _MOTIONS[len(shots) % len(_MOTIONS)]
+
         shots.append(
             {
                 "narration": narration,
                 "image_prompt": image_prompt,
                 "motion": motion,
                 "caption": str(item.get("caption", "")).strip()[:60],
-                # Provisional; the tts stage overwrites this with measured audio length.
                 "duration_s": float(item.get("duration_s", 5.0)) or 5.0,
             }
         )
+
     if len(shots) < _MIN_SHOTS:
-        raise ValueError(f"only {len(shots)} valid shots parsed (need >= {_MIN_SHOTS})")
+        raise ValueError(
+            f"only {len(shots)} valid shots parsed (need >= {_MIN_SHOTS})"
+        )
+
     return shots
 
 
@@ -105,9 +126,15 @@ def run(spine: Run, cfg: Config, *, dry_run: bool = False) -> Run:
 
     title = spine.topic.title if spine.topic else ""
     prompt = _direction_prompt(spine.script.full_text)
+
     providers = build_llm_providers(
-        cfg, prompt=prompt, kind="direction", allow_cerebras=False, dry_run=dry_run
+        cfg,
+        prompt=prompt,
+        kind="direction",
+        allow_cerebras=False,
+        dry_run=dry_run,
     )
+
     llm_text, provider = try_llm(providers)
 
     if dry_run or not llm_text:
@@ -115,9 +142,16 @@ def run(spine: Run, cfg: Config, *, dry_run: bool = False) -> Run:
     else:
         try:
             raw_shots = _coerce_shots(_extract_json_array(llm_text))
-            log.info("direction: parsed %d shots from %s", len(raw_shots), provider)
-        except Exception as exc:  # noqa: BLE001 - never let the pipeline die on parse
-            log.warning("direction: shot-list parse failed (%s); using template shots", exc)
+            log.info(
+                "direction: parsed %d shots from %s",
+                len(raw_shots),
+                provider,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "direction: shot-list parse failed (%s); using template shots",
+                exc,
+            )
             raw_shots, provider = _template_shots(title)
 
     spine.shots = [
@@ -131,6 +165,13 @@ def run(spine: Run, cfg: Config, *, dry_run: bool = False) -> Run:
         )
         for i, s in enumerate(raw_shots)
     ]
+
     spine.stage(STAGE).provider_used = provider
-    log.info("direction: %d shots via %s", len(spine.shots), provider)
+
+    log.info(
+        "direction: %d shots via %s",
+        len(spine.shots),
+        provider,
+    )
+
     return spine
