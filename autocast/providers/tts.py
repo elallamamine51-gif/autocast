@@ -118,15 +118,15 @@ def _synth_say(text: str, base: str) -> str:
 
 
 def build_synth_providers(cfg: Config, *, text: str, base: str) -> list[Provider[str]]:
-    """Try Italian Kokoro first, then Italian Edge TTS, then macOS say."""
+    """Try Italian Edge TTS first, then Kokoro, then macOS say."""
     return [
-        Provider(
-            "kokoro-82m-it",
-            lambda: _synth_kokoro(text, base, _KOKORO_VOICE),
-        ),
         Provider(
             "edge-tts-it",
             lambda: _synth_edge(text, base, _EDGE_VOICE),
+        ),
+        Provider(
+            "kokoro-82m-it",
+            lambda: _synth_kokoro(text, base, _KOKORO_VOICE),
         ),
         Provider("macos-say", lambda: _synth_say(text, base)),
     ]
